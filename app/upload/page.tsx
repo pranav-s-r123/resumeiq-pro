@@ -1,5 +1,6 @@
 "use client";
 import { supabase } from "@/lib/supabase-client";
+import { saveLocalResumeHistory } from "@/lib/history-storage";
 
 import { useState, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -150,6 +151,13 @@ export default function UploadPage() {
           ]);
         if (historyError) {
           console.warn("Client history fallback insert failed:", historyError.message);
+          saveLocalResumeHistory(userId, {
+            file_name: payload.fileName || file.name,
+            ats_score: payload.atsScore,
+            job_match_score: payload.jobMatchScore ?? null,
+            overall_grade: payload.overallGrade,
+            created_at: payload.analyzedAt,
+          });
         }
       }
 

@@ -20,6 +20,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { supabase } from "@/lib/supabase-client";
+import {
+  getLocalResumeHistory,
+  mergeResumeHistory,
+} from "@/lib/history-storage";
 import { toast } from "sonner";
 
 interface User {
@@ -70,14 +74,16 @@ export default function DashboardPage() {
   console.log("History Data:", data);
   console.log("History Error:", error);
 
+  const localHistory = getLocalResumeHistory(currentUser.id);
+
   if (error) {
     console.error("History fetch error:", error);
-    toast.error("Failed to load history");
+    setResumeHistory(localHistory);
     setLoading(false);
     return;
   }
 
-  setResumeHistory(data || []);
+  setResumeHistory(mergeResumeHistory(data || [], localHistory));
   setLoading(false);
 };
   useEffect(() => {
