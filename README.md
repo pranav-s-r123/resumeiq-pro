@@ -42,12 +42,12 @@ AI-powered ATS resume analyzer built with Next.js, Tailwind CSS, Supabase, and G
 
 2. **Configure environment variables**
 
-   Create `.env.local` in the project root:
+   Copy `.env.example` to `.env.local` (already ignored by `.gitignore`) and replace the placeholders with your keys:
 
    ```env
-   NEXT_PUBLIC_SUPABASE_URL=your_supabase_project_url
-   NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
-   GROQ_API_KEY=your_groq_api_key
+   NEXT_PUBLIC_SUPABASE_URL=actual_supabase_url_here
+   NEXT_PUBLIC_SUPABASE_ANON_KEY=actual_supabase_anon_key_here
+   GROQ_API_KEY=actual_groq_api_key_here
    ```
 
 3. **Run the development server**
