@@ -45,6 +45,10 @@ export default function UploadPage() {
     setIsDragging(false);
   }, []);
 
+  const isPdfFile = (candidate: File) =>
+    candidate.type === "application/pdf" ||
+    candidate.name.toLowerCase().endsWith(".pdf");
+
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -53,7 +57,7 @@ export default function UploadPage() {
     const files = e.dataTransfer.files;
     if (files && files.length > 0) {
       const droppedFile = files[0];
-      if (droppedFile.type === "application/pdf") {
+      if (isPdfFile(droppedFile)) {
         setFile(droppedFile);
       } else {
         toast.error("Please upload a PDF file");
@@ -64,7 +68,7 @@ export default function UploadPage() {
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFile = e.target.files?.[0];
     if (selectedFile) {
-      if (selectedFile.type === "application/pdf") {
+      if (isPdfFile(selectedFile)) {
         setFile(selectedFile);
       } else {
         toast.error("Please upload a PDF file");
@@ -87,31 +91,77 @@ export default function UploadPage() {
     try {
       const formData = new FormData();
       formData.append("resume", file);
-      const {
-  data: { user },
-} = await supabase.auth.getUser();
 
-formData.append("userId", user?.id || "");
+      let userId = "";
+      let accessToken = "";
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        userId = session?.user?.id || "";
+        accessToken = session?.access_token || "";
+      } catch (authError) {
+        console.warn("Unable to read auth session before upload:", authError);
+      }
+
+      formData.append("userId", userId);
       if (jobDescription) {
         formData.append("jobDescription", jobDescription);
       }
 
+      const headers: Record<string, string> = {};
+      if (accessToken) {
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+
       const response = await fetch("/api/analyze", {
         method: "POST",
+        headers,
         body: formData,
       });
 
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || "Failed to analyze resume");
+      const responseText = await response.text();
+      let payload: any = null;
+      try {
+        payload = responseText ? JSON.parse(responseText) : null;
+      } catch {
+        payload = null;
       }
 
-      const results = await response.json();
-      sessionStorage.setItem("analysisResults", JSON.stringify(results));
+      if (!response.ok) {
+        throw new Error(payload?.error || "Failed to analyze resume");
+      }
+
+      if (!payload) {
+        throw new Error("Empty analysis response from server");
+      }
+
+      if (!payload.savedToHistory && userId) {
+        const { error: historyError } = await supabase
+          .from("resume_history")
+          .insert([
+            {
+              user_id: userId,
+              file_name: payload.fileName || file.name,
+              ats_score: payload.atsScore,
+              job_match_score: payload.jobMatchScore ?? null,
+              overall_grade: payload.overallGrade,
+            },
+          ]);
+        if (historyError) {
+          console.warn("Client history fallback insert failed:", historyError.message);
+        }
+      }
+
+      sessionStorage.setItem("analysisResults", JSON.stringify(payload));
       router.push("/results");
     } catch (error) {
       console.error("Error analyzing resume:", error);
-      toast.error(error instanceof Error ? error.message : "Failed to analyze resume");
+      const message =
+        error instanceof Error && error.message && error.message !== "Load failed"
+          ? error.message
+          : "Network error while analyzing resume. Please make sure the server is running and try again.";
+      toast.error(message);
       setIsAnalyzing(false);
     }
   };

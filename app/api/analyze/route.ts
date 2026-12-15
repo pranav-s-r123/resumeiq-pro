@@ -1,20 +1,33 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServerClient } from "@supabase/ssr";
+import { createClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
+import { extractPdfText } from "@/lib/pdf-helper";
+import {
+  analyzeResumeLocally,
+  deduplicateStrings,
+  scoreToGrade,
+  type ResumeAnalysisResult,
+} from "@/lib/ats-analyzer";
 
 async function callGroq(prompt: string) {
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) {
+    throw new Error("GROQ_API_KEY is not configured");
+  }
+
   const res = await fetch(
     "https://api.groq.com/openai/v1/chat/completions",
     {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+        Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
         model: "llama-3.3-70b-versatile",
         messages: [{ role: "user", content: prompt }],
-        temperature: 0.3,
+        temperature: 0.2,
       }),
     }
   );
@@ -22,7 +35,7 @@ async function callGroq(prompt: string) {
   if (!res.ok) {
     const error = await res.text();
     console.error("Groq Error:", error);
-    throw new Error("Groq API failed");
+    throw new Error(`Groq API failed (${res.status})`);
   }
 
   return res.json();
@@ -44,48 +57,60 @@ function safeParseJSON(text: string) {
   }
 }
 
-function ensureArray(arr: any, fallback: string[]) {
-  return Array.isArray(arr) && arr.length > 0 ? arr : fallback;
-}
-
 export async function POST(request: NextRequest) {
   try {
-    // ---------------------------
-    // 1. Supabase Auth (FIXED)
-    // ---------------------------
-    const cookieStore = await cookies();
+    // 1. Resolve authenticated Supabase user (Bearer token first, cookie fallback)
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
+    const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
+    const authHeader = request.headers.get("authorization");
+    const bearerToken = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
 
-    const supabase = createServerClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-      {
+    let dbClient: ReturnType<typeof createClient<any>> | ReturnType<typeof createServerClient<any>>;
+    let user: { id: string } | null = null;
+
+    if (bearerToken) {
+      const tokenClient = createClient(supabaseUrl, supabaseAnonKey, {
+        global: {
+          headers: {
+            Authorization: `Bearer ${bearerToken}`,
+          },
+        },
+      });
+      const { data } = await tokenClient.auth
+        .getUser(bearerToken)
+        .catch(() => ({ data: { user: null } }));
+      user = data.user;
+      dbClient = tokenClient;
+    } else {
+      const cookieStore = cookies();
+      const cookieClient = createServerClient(supabaseUrl, supabaseAnonKey, {
         cookies: {
           getAll() {
             return cookieStore.getAll();
           },
           setAll(cookiesToSet) {
-            cookiesToSet.forEach(({ name, value, options }) => {
-              cookieStore.set(name, value, options);
-            });
+            try {
+              cookiesToSet.forEach(({ name, value, options }) => {
+                cookieStore.set(name, value, options);
+              });
+            } catch {
+              // Route handlers expose ReadonlyRequestCookies in Next 13.5
+            }
           },
         },
-      }
-    );
+      });
+      const { data } = await cookieClient.auth
+        .getUser()
+        .catch(() => ({ data: { user: null } }));
+      user = data.user;
+      dbClient = cookieClient;
+    }
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-   console.log("AUTH USER:", user);
-   console.log("AUTH USER ID:", user?.id);  
-
-    // ---------------------------
-    // 2. Form Data
-    // ---------------------------
+    // 2. Parse Form Data
     const formData = await request.formData();
-    const file = formData.get("resume") as File;
+    const file = formData.get("resume") as File | null;
     const jobDescription =
-      (formData.get("jobDescription") as string) || "";
+      ((formData.get("jobDescription") as string) || "").trim();
 
     if (!file) {
       return NextResponse.json(
@@ -94,171 +119,146 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // ---------------------------
-    // 3. Extract text
-    // ---------------------------
+    // 3. Extract text from PDF
     const buffer = Buffer.from(await file.arrayBuffer());
-    let resumeText = buffer
-      .toString("latin1")
-      .replace(/[^\x20-\x7E\n]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 3500);
+    const extractedText = await extractPdfText(buffer);
+    const resumeText = extractedText.slice(0, 8000);
 
     if (resumeText.length < 20) {
       return NextResponse.json(
-        { error: "Could not extract resume text" },
+        {
+          error:
+            "Could not extract readable text from this PDF. Please upload a text-based PDF rather than a scanned image.",
+        },
         { status: 400 }
       );
     }
 
-    // ---------------------------
-    // 4. Prompt
-    // ---------------------------
-    const prompt = `
-You are an ATS Resume Analyzer.
+    // 4. Analyze using Groq AI when available, falling back to local resume-based ATS scoring
+    const localBaseline = analyzeResumeLocally(resumeText, jobDescription);
+    let analysisResult: ResumeAnalysisResult = localBaseline;
 
-Return ONLY valid JSON:
+    const prompt = `
+You are an expert ATS (Applicant Tracking System) Resume Analyzer.
+Analyze the resume text carefully and return ONLY valid JSON matching this exact structure:
 {
   "atsScore": number,
-  "jobMatchScore": number,
-  "overallGrade": "A",
-  "skillsFound": [],
-  "skillsMissing": [],
-  "keywordsFound": [],
-  "keywordsMissing": [],
-  "aiSuggestions": []
+  "jobMatchScore": ${jobDescription ? "number" : "null"},
+  "overallGrade": "A" | "B" | "C" | "D",
+  "skillsFound": string[],
+  "skillsMissing": string[],
+  "keywordsFound": string[],
+  "keywordsMissing": string[],
+  "aiSuggestions": string[]
 }
 
 Rules:
-- atsScore: 50-95
-- jobMatchScore: 40-95
-- NEVER empty arrays
-- minimum 5 skillsFound
-- minimum 3 skillsMissing
-- minimum 5 keywordsFound
-- minimum 3 keywordsMissing
-- minimum 3 aiSuggestions
+- Base every score, skill, keyword, and suggestion strictly on the provided Resume${jobDescription ? " and Job Description" : ""}.
+- atsScore: integer 0-100 reflecting formatting/section structure, contact info, quantified achievements, action verbs, and skill depth.
+- ${jobDescription ? "jobMatchScore: integer 0-100 reflecting match against the Job Description." : "jobMatchScore: null (no job description provided)."}
+- overallGrade: "A" (85+), "B" (70-84), "C" (55-69), or "D" (<55).
+- Provide 4-12 specific items in skillsFound, 3-8 in skillsMissing, 4-12 in keywordsFound, 3-8 in keywordsMissing, and 3-6 actionable aiSuggestions.
 
 Resume:
 ${resumeText}
-
-Job Description:
-${jobDescription}
+${jobDescription ? `\nJob Description:\n${jobDescription}` : ""}
 `;
 
-    // ---------------------------
-    // 5. Call Groq
-    // ---------------------------
-    const groqData = await callGroq(prompt);
-
-    const responseText =
-      groqData?.choices?.[0]?.message?.content || "";
-
-    if (!responseText) throw new Error("Empty AI response");
-
-    let analysisResult;
-
     try {
-      analysisResult = safeParseJSON(responseText);
-    } catch {
-      analysisResult = {
-        atsScore: 65,
-        jobMatchScore: 55,
-        overallGrade: "C",
-        skillsFound: ["Java", "Communication", "Teamwork"],
-        skillsMissing: ["System Design", "Testing"],
-        keywordsFound: ["Java", "Git", "Projects"],
-        keywordsMissing: ["Cloud", "REST API"],
-        aiSuggestions: ["Improve formatting", "Add more projects"],
-      };
+      const groqData = await callGroq(prompt);
+      const responseText =
+        groqData?.choices?.[0]?.message?.content || "";
+
+      if (responseText) {
+        const parsed = safeParseJSON(responseText);
+        const parsedAts = Number(parsed.atsScore);
+        const atsScore = Number.isFinite(parsedAts)
+          ? Math.max(0, Math.min(100, Math.round(parsedAts)))
+          : localBaseline.atsScore;
+
+        const parsedJobMatch = Number(parsed.jobMatchScore);
+        const jobMatchScore = jobDescription
+          ? Number.isFinite(parsedJobMatch)
+            ? Math.max(0, Math.min(100, Math.round(parsedJobMatch)))
+            : localBaseline.jobMatchScore
+          : null;
+
+        const validGrades = new Set(["A", "B", "C", "D"]);
+        const overallGrade = validGrades.has(parsed.overallGrade)
+          ? parsed.overallGrade
+          : scoreToGrade(atsScore);
+
+        analysisResult = {
+          atsScore,
+          jobMatchScore,
+          overallGrade,
+          skillsFound: deduplicateStrings(
+            parsed.skillsFound,
+            localBaseline.skillsFound
+          ),
+          skillsMissing: deduplicateStrings(
+            parsed.skillsMissing,
+            localBaseline.skillsMissing
+          ),
+          keywordsFound: deduplicateStrings(
+            parsed.keywordsFound,
+            localBaseline.keywordsFound
+          ),
+          keywordsMissing: deduplicateStrings(
+            parsed.keywordsMissing,
+            localBaseline.keywordsMissing
+          ),
+          aiSuggestions: deduplicateStrings(
+            parsed.aiSuggestions,
+            localBaseline.aiSuggestions
+          ),
+        };
+      }
+    } catch (groqErr) {
+      console.warn(
+        "Groq unavailable, using local resume-based ATS analysis:",
+        groqErr instanceof Error ? groqErr.message : groqErr
+      );
     }
 
-    // ---------------------------
-    // 6. Normalize scores
-    // ---------------------------
-    const atsScore = Math.max(
-      40,
-      Math.min(95, Number(analysisResult.atsScore) || 65)
-    );
+    // 5. Persist history to Supabase when authenticated
+    let savedToHistory = false;
+    if (user?.id) {
+      try {
+        const { error } = await dbClient
+          .from("resume_history")
+          .insert([
+            {
+              user_id: user.id,
+              file_name: file.name,
+              ats_score: analysisResult.atsScore,
+              job_match_score: analysisResult.jobMatchScore,
+              overall_grade: analysisResult.overallGrade,
+            },
+          ])
+          .select();
 
-    const jobMatchScore = Math.max(
-      30,
-      Math.min(95, Number(analysisResult.jobMatchScore) || 55)
-    );
+        if (error) {
+          console.warn("Supabase insert warning:", error.message);
+        } else {
+          savedToHistory = true;
+        }
+      } catch (dbErr) {
+        console.warn("Supabase history save skipped:", dbErr);
+      }
+    }
 
-    const overallGrade = analysisResult.overallGrade || "C";
-
-    // ---------------------------
-    // 7. Save to Supabase
-    // ---------------------------
-    const { data, error } = await supabase
-      .from("resume_history")
-      .insert([
-        {
-          user_id: user?.id ?? null,
-          file_name: file.name,
-          ats_score: atsScore,
-          job_match_score: jobMatchScore,
-          overall_grade: overallGrade,
-        },
-      ])
-      .select();
-
-    console.log("INSERT DATA:", data);
-    console.log("INSERT ERROR:", error);
-
-    // ---------------------------
-    // 8. Response
-    // ---------------------------
+    // 6. Return Analysis Results
     return NextResponse.json({
       fileName: file.name,
       analyzedAt: new Date().toISOString(),
-      atsScore,
-      jobMatchScore,
-      overallGrade,
-
-      skillsFound: ensureArray(analysisResult.skillsFound, [
-        "Communication",
-        "Problem Solving",
-        "Teamwork",
-        "Java",
-        "Projects",
-      ]),
-
-      skillsMissing: ensureArray(analysisResult.skillsMissing, [
-        "Leadership",
-        "System Design",
-        "Testing",
-      ]),
-
-      keywordsFound: ensureArray(analysisResult.keywordsFound, [
-        "Java",
-        "Projects",
-        "Development",
-        "Programming",
-        "Git",
-      ]),
-
-      keywordsMissing: ensureArray(analysisResult.keywordsMissing, [
-        "REST API",
-        "Microservices",
-        "Cloud",
-      ]),
-
-      aiSuggestions: ensureArray(analysisResult.aiSuggestions, [
-        "Add measurable outcomes",
-        "Improve formatting",
-        "Add more technical keywords",
-      ]),
+      savedToHistory,
+      ...analysisResult,
     });
   } catch (error) {
-    console.error(error);
-
+    console.error("Analyze route error:", error);
     return NextResponse.json(
-      {
-        error: "Failed to analyze resume",
-      },
+      { error: "Failed to analyze resume" },
       { status: 500 }
     );
   }

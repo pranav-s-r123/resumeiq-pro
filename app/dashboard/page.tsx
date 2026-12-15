@@ -262,18 +262,40 @@ export default function DashboardPage() {
               {resumeHistory.length === 0 ? (
                 <p className="text-slate-400">No resumes yet.</p>
               ) : (
-                resumeHistory.map((r) => (
-                  <div
-                    key={r.id}
-                    className="flex justify-between border-b border-slate-700 py-3"
-                  >
-                    <span className="text-white">{r.file_name}</span>
-                    <span className="text-emerald-400">{r.ats_score}%</span>
-                    <Badge className={getGradeColor(r.overall_grade)}>
-                      {r.overall_grade}
-                    </Badge>
-                  </div>
-                ))
+                <div className="divide-y divide-slate-700/70">
+                  {resumeHistory.map((r) => (
+                    <div
+                      key={r.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-white font-medium truncate">
+                          {r.file_name}
+                        </p>
+                        <p className="text-slate-400 text-xs">
+                          {new Date(r.created_at).toLocaleString()}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-4 shrink-0">
+                        {r.job_match_score !== null &&
+                          r.job_match_score !== undefined && (
+                            <span className="text-slate-300 text-sm">
+                              Match:{" "}
+                              <span className="text-blue-400 font-medium">
+                                {r.job_match_score}%
+                              </span>
+                            </span>
+                          )}
+                        <span className="text-emerald-400 font-semibold">
+                          ATS: {r.ats_score}%
+                        </span>
+                        <Badge className={getGradeColor(r.overall_grade)}>
+                          {r.overall_grade}
+                        </Badge>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </CardContent>
           </Card>

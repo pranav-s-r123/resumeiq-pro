@@ -42,7 +42,12 @@ export default function ResultsPage() {
   useEffect(() => {
     const storedResults = sessionStorage.getItem("analysisResults");
     if (storedResults) {
-      setResults(JSON.parse(storedResults));
+      try {
+        setResults(JSON.parse(storedResults));
+      } catch (error) {
+        console.error("Invalid stored analysis results:", error);
+        sessionStorage.removeItem("analysisResults");
+      }
     }
   }, []);
 
@@ -146,7 +151,12 @@ export default function ResultsPage() {
                 {new Date(results.analyzedAt).toLocaleDateString()}
               </p>
             </div>
-            <div className="flex gap-3">
+            <div className="flex flex-wrap gap-3">
+              <Link href="/dashboard">
+                <Button variant="outline" className="border-slate-600 text-slate-300 hover:bg-slate-800">
+                  Dashboard
+                </Button>
+              </Link>
               <Link href="/upload">
                 <Button variant="outline" className="border-slate-600 text-slate-300 hover:bg-slate-800">
                   <ArrowLeft className="mr-2 h-4 w-4" />
@@ -189,7 +199,11 @@ export default function ResultsPage() {
             >
               <Card className="glassmorphism h-full">
                 <CardContent className="p-8 flex flex-col items-center justify-center">
-                  <div className="w-32 h-32 rounded-full gradient-emerald flex items-center justify-center mb-4">
+                  <div
+                    className={`w-32 h-32 rounded-full flex items-center justify-center mb-4 ${getGradeColor(
+                      results.overallGrade
+                    )}`}
+                  >
                     <span className="text-6xl font-bold text-white">
                       {results.overallGrade}
                     </span>
@@ -211,7 +225,8 @@ export default function ResultsPage() {
             >
               <Card className="glassmorphism h-full">
                 <CardContent className="p-8 flex flex-col items-center justify-center">
-                  {results.jobMatchScore ? (
+                  {results.jobMatchScore !== null &&
+                  results.jobMatchScore !== undefined ? (
                     <>
                       <div className="w-full mb-4">
                         <div className="flex justify-between items-center mb-2">
@@ -271,9 +286,9 @@ export default function ResultsPage() {
                 </CardHeader>
                 <CardContent>
                   <div className="flex flex-wrap gap-2">
-                    {results.skillsFound.map((skill) => (
+                    {results.skillsFound.map((skill, index) => (
                       <Badge
-                        key={skill}
+                        key={`${skill}-${index}`}
                         className="bg-emerald-500/20 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/30"
                       >
                         {skill}
@@ -300,9 +315,9 @@ export default function ResultsPage() {
                 </CardHeader>
                 <CardContent>
                   <div className="flex flex-wrap gap-2">
-                    {results.skillsMissing.map((skill) => (
+                    {results.skillsMissing.map((skill, index) => (
                       <Badge
-                        key={skill}
+                        key={`${skill}-${index}`}
                         variant="outline"
                         className="border-red-500/30 text-red-400 hover:bg-red-500/10"
                       >
@@ -332,9 +347,9 @@ export default function ResultsPage() {
                 </CardHeader>
                 <CardContent>
                   <div className="flex flex-wrap gap-2">
-                    {results.keywordsFound.map((keyword) => (
+                    {results.keywordsFound.map((keyword, index) => (
                       <Badge
-                        key={keyword}
+                        key={`${keyword}-${index}`}
                         className="bg-blue-500/20 text-blue-400 border-blue-500/30"
                       >
                         {keyword}
@@ -361,9 +376,9 @@ export default function ResultsPage() {
                 </CardHeader>
                 <CardContent>
                   <div className="flex flex-wrap gap-2">
-                    {results.keywordsMissing.map((keyword) => (
+                    {results.keywordsMissing.map((keyword, index) => (
                       <Badge
-                        key={keyword}
+                        key={`${keyword}-${index}`}
                         variant="outline"
                         className="border-amber-500/30 text-amber-400 hover:bg-amber-500/10"
                       >
